@@ -986,6 +986,12 @@ class CSSParser:
         if not combinator:
             combinator = WS_COMBINATOR
         if combinator == COMMA_COMBINATOR:
+            if not has_selector:
+                raise SelectorSyntaxError(
+                    f"The combinator '{combinator}' at position {index}, must have a selector before it",
+                    self.pattern,
+                    index
+                )
             sel.rel_type = rel_type
             selectors[-1].relations.append(sel)
             rel_type = ":" + WS_COMBINATOR
@@ -1040,9 +1046,9 @@ class CSSParser:
 
             # If we are in a forgiving pseudo class, just make the selector a "no match"
             if combinator == COMMA_COMBINATOR:
-                sel.no_match = True
+                self.count += 1
+                self.check_count()
                 del relations[:]
-                selectors.append(sel)
         else:
             if combinator == COMMA_COMBINATOR:
                 if not sel.tag and not is_pseudo:
@@ -1263,6 +1269,8 @@ class CSSParser:
         # Forgive empty slots in pseudo-classes that have lists (and are forgiving)
         elif ctx.is_forgive and (not selectors or not relations):
             # Handle normal pseudo-classes with empty slots like `:is()` etc.
+            self.count += 1
+            self.check_count()
             sel.no_match = True
             del relations[:]
             selectors.append(sel)
