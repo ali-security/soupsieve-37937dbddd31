@@ -571,6 +571,7 @@ class CSSMatch(_DocumentNav):
         self.iframe_restrict = False
         self.sib_cache = {}  # type: dict[tuple[int, int], int]
         self.anc_cache = {}  # type: dict[tuple[int, int, bool], bool]
+        self.desc_cache = {}  # type: dict[tuple[int, int, bool], bool]
         self.index_cache = {}  # type: dict[int, dict[int, int]]
 
         # Find the root element for the whole tree
@@ -600,6 +601,7 @@ class CSSMatch(_DocumentNav):
 
         self.sib_cache.clear()
         self.anc_cache.clear()
+        self.desc_cache.clear()
         self.index_cache.clear()
 
     def supports_namespaces(self) -> bool:
@@ -969,7 +971,18 @@ class CSSMatch(_DocumentNav):
                     parent = self.get_parent(parent, no_iframe=self.iframe_restrict)
         elif relation[0].rel_type == REL_CLOSE_PARENT:
             parent = self.get_parent(el, no_iframe=self.iframe_restrict)
-            if parent:
+            if not parent:
+                pass
+            elif self.enable_cache:
+                # Siblings share the parent, so cache whether it matches to avoid evaluating it again for every child.
+                # This is inlined, instead of going through `match_ancestor`, as an extra generator is costly on
+                # documents where most parents have a single child and the cache rarely gets a hit.
+                key = (id(parent), id(relation), self.iframe_restrict)
+                cached = self.anc_cache.get(key)
+                if cached is None:
+                    cached = self.anc_cache[key] = yield parent, relation
+                found = cached
+            else:
                 found = yield parent, relation
         elif relation[0].rel_type == REL_SIBLING:
             if self.enable_cache:
@@ -1004,6 +1017,48 @@ class CSSMatch(_DocumentNav):
                 break
         return match
 
+    def match_descendant(self, el: bs4.Tag, relation: ct.SelectorList) -> MatchGenerator:
+        """
+        Match descendant relation of `:has()`.
+
+        Every element matched by `:has()` searches all of its descendants, which is quadratic in the depth
+        of the document. Every element visited on the search shares the result, so cache whether each one
+        is or has a matching descendant: an element searched without a match is cached along with all of
+        its descendants, and when there is a match, the element and all of those it is nested in are cached.
+        """
+
+        found = False
+        # Elements whose contents are being searched, outermost first, and elements searched without a match
+        searching = []  # type: list[tuple[int, int, bool]]
+        searched = []  # type: list[tuple[int, int, bool]]
+        stack = [self.get_tag_children(el, no_iframe=self.iframe_restrict)]
+        while stack and not found:
+            for child in stack[-1]:
+                # The search stops at different points depending on the `iframe` restriction, so it is part of the key.
+                key = (id(child), id(relation), self.iframe_restrict)
+                if key in self.desc_cache:
+                    if self.desc_cache[key]:
+                        found = True
+                        break
+                    continue
+                searching.append(key)
+                if (yield child, relation):
+                    found = True
+                else:
+                    stack.append(self.get_tag_children(child, no_iframe=self.iframe_restrict))
+                break
+            else:
+                stack.pop()
+                if searching:
+                    searched.append(searching.pop())
+
+        for key in searching:
+            self.desc_cache[key] = True
+        for key in searched:
+            self.desc_cache[key] = False
+
+        return found
+
     def match_future_relations(self, el: bs4.Tag, relation: ct.SelectorList) -> MatchGenerator:
         """Match future relationship."""
 
@@ -1013,7 +1068,10 @@ class CSSMatch(_DocumentNav):
             return found
 
         if relation[0].rel_type == REL_HAS_PARENT:
-            found = yield from self.match_future_child(el, relation, True)
+            if self.enable_cache:
+                found = yield from self.match_descendant(el, relation)
+            else:
+                found = yield from self.match_future_child(el, relation, True)
         elif relation[0].rel_type == REL_HAS_CLOSE_PARENT:
             found = yield from self.match_future_child(el, relation)
         elif relation[0].rel_type == REL_HAS_SIBLING:
